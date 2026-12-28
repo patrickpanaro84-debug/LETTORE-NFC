@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>SAF Savona | Lettore NFC</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font:16px system-ui,Arial,sans-serif;background:#101012;color:#f5f5f5}
+header{padding:18px;border-bottom:3px solid #d72e36;background:#1b1b1e;display:flex;align-items:center;gap:12px}
+header b{font-size:21px}
+header small{display:block;color:#b8b8bf;font-size:12px;letter-spacing:1.2px}
+.logo{border:2px solid #e63740;color:#ef555d;font-weight:900;padding:10px;border-radius:12px}
+main{max-width:680px;margin:auto;padding:16px}
+h1{font-size:25px;margin:6px 0 12px;overflow-wrap:anywhere}
+h2{font-size:18px;margin:8px 0}
+p{line-height:1.5;color:#d0d0d6}
+button{border:0;border-radius:9px;padding:13px;font:700 16px system-ui;background:#c82b34;color:#fff;cursor:pointer}
+button:disabled{opacity:.5}
+.secondary{background:#36363d}
+.card{background:#1b1b1f;border:1px solid #35353b;border-radius:13px;padding:15px;margin:12px 0}
+.stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}
+.stat{background:#252528;border-radius:10px;padding:12px 7px;text-align:center}
+.stat strong{font-size:28px;display:block;font-variant-numeric:tabular-nums}
+.stat small{font-size:13px}
+.green{color:#71e1ad}
+.red{color:#ff979d}
+progress{width:100%;height:13px;accent-color:#36c782;margin-top:12px}
+.row{display:flex;gap:8px;flex-wrap:wrap}
+.row button{flex:1;min-width:125px}
+.item{margin:7px 0;border-radius:9px;background:#242429;border:1px solid #3c3c42;padding:12px;display:flex;gap:8px;align-items:center;justify-content:space-between}
+.item strong{overflow-wrap:anywhere}
+.item span{flex-shrink:0;font-size:13px}
+.item.read{border-color:#307d56;background:#153629}
+.item.read span{color:#9df2c3}
+.item.pending span{color:#ffb7bb}
+#status{min-height:48px;white-space:pre-wrap;overflow-wrap:anywhere}
+textarea{width:100%;background:#101012;color:#fff;border:1px solid #67676e;border-radius:8px;padding:12px;font:14px monospace;min-height:90px}
+label{display:block;margin:10px 0;color:#d0d0d6}
+footer{font-size:13px;color:#b8b8bf;margin:20px 0}
+#main[hidden],#fallback[hidden],#error[hidden]{display:none}
+</style>
+</head>
+<body>
+<header>
+<div class="logo">SAF</div>
+<div><b>SAVONA</b><small>CONTROLLO CARICAMENTO NFC</small></div>
+</header>
+<main>
+<div id="error" class="card" role="alert" hidden></div>
+<div id="main" hidden>
+<h1 id="bag"></h1>
+<div class="card">
+<div class="stats">
+<div class="stat"><strong id="expected">0</strong><small>Previsti</small></div>
+<div class="stat"><strong class="green" id="detected">0</strong><small>Letti</small></div>
+<div class="stat"><strong class="red" id="pending">0</strong><small>Da leggere</small></div>
+</div>
+<progress id="progress" max="1" value="0"></progress>
+<p id="status" role="status" aria-live="polite">Premi Avvia scansione e avvicina un tag alla volta al telefono.</p>
+<div class="row">
+<button id="start">Avvia scansione</button>
+<button id="stop" class="secondary" disabled>Pausa</button>
+</div>
+</div>
+<div class="card">
+<h2>Materiali della sacca</h2>
+<div id="list"></div>
+</div>
+<div class="card">
+<p id="foreign" hidden class="red"></p>
+<div class="row">
+<button id="finish" disabled>Trasferisci risultati</button>
+</div>
+<div id="fallback" hidden>
+<label for="transfer">Se il trasferimento automatico non riesce, copia questo codice e incollalo nel controllo del portale.</label>
+<textarea id="transfer" readonly></textarea>
+<div class="row">
+<button id="copy" class="secondary">Copia risultati</button>
+</div>
+</div>
+</div>
+<footer>La lettura NFC indica solo che il tag è stato rilevato. Nel portale occorre confermare la presenza fisica, l'integrità e gli eventuali mancanti. I dati non vengono inviati a server da questo lettore.</footer>
+</div>
+</main>
+<script>
+'use strict';
+const byId=id=>document.getElementById(id);
+const ID=/^[a-f0-9]{32}$/;
+const NONCE=/^[a-f0-9]{32}$/;
+const APP=/^https:\/\/script\.google\.com\/(?:a\/macros\/[A-Za-z0-9.-]+\/|macros\/)s\/[A-Za-z0-9_-]+\/exec$/;
+
+function parseSetup(hash){
+  const cfg=JSON.parse(decodeURIComponent(hash.replace(/^#/,'').slice(3)));
+  if(!hash.startsWith('#v1:')||!NONCE.test(cfg.nonce)||!APP.test(cfg.base)||!Array.isArray(cfg.items)||cfg.items.length<1||cfg.items.length>200||typeof cfg.name!=='string'||cfg.name.length>150)throw Error('Apri il lettore dal controllo della sacca nel portale SAF.');
+  const origin=new URL(cfg.origin);
+  if(origin.protocol!=='https:'||origin.origin!==cfg.origin||!(origin.hostname.endsWith('.googleusercontent.com')||origin.hostname==='script.google.com'))throw Error('Origine portale non valida.');
+  const ids=new Set();
+  for(const item of cfg.items){
+    if(!ID.test(item.id)||typeof item.name!=='string'||item.name.length>500||ids.has(item.id))throw Error('Elenco materiali non valido.');
+    ids.add(item.id);
+  }
+  return cfg;
+}
+
+function tagID(value,base){
+  try{
+    const url=new URL(value.trim()), app=new URL(base);
+    if(url.protocol!=='https:'||url.origin!==app.origin||url.pathname!==app.pathname||url.username||url.password||url.searchParams.getAll('dpi').length!==1||url.searchParams.has('sacca'))return '';
+    const id=url.searchParams.get('dpi');
+    return ID.test(id)?id:'';
+  }catch(e){return ''}
+}
+
+function textRecord(record){
+  try{
+    if(!['url','absolute-url','text'].includes(record.recordType)||!record.data)return '';
+    return new TextDecoder(record.recordType==='text'?(record.encoding||'utf-8'):'utf-8').decode(record.data);
+  }catch(e){return ''}
+}
+
+function getRecordID(message,base){
+  const values=new Set();
+  for(const r of message.records){
+    const id=tagID(textRecord(r),base);
+    if(id)values.add(id);
+  }
+  return values.size===1?[...values][0]:'';
+}
+
+function transferCode(nonce,ids){
+  return 'SAF-NFC1:'+nonce+':'+[...ids].join(',');
+}
+
+let cfg;
+try{
+  cfg=parseSetup(location.hash);
+}catch(e){
+  byId('error').hidden=false;
+  byId('error').textContent='Apri il lettore dal pulsante Controllo NFC di una sacca nel portale SAF.';
+}
+
+if(cfg){
+  const expected=new Map(cfg.items.map(x=>[x.id,x.name])),seen=new Set(),extras=new Set(),rows=new Map();
+  let controller=null,reader=null,starting=false,sent=false,acknowledged=false;
+
+  history.replaceState(null,'',location.pathname+location.search);
+  byId('main').hidden=false;
+  byId('bag').textContent=cfg.name;
+  byId('expected').textContent=expected.size;
+  byId('progress').max=expected.size;
+  byId('pending').textContent=expected.size;
+
+  for(const [id,name]of expected){
+    const row=document.createElement('div'),t=document.createElement('strong'),s=document.createElement('span');
+    row.className='item pending';
+    t.textContent=name;
+    s.textContent='Da leggere';
+    row.append(t,s);
+    byId('list').append(row);
+    rows.set(id,{row,s});
+  }
+
+  function status(text){
+    byId('status').textContent=text;
+  }
+
+  function update(){
+    byId('detected').textContent=seen.size;
+    byId('pending').textContent=expected.size-seen.size;
+    byId('progress').value=seen.size;
+
+    for(const [id,v]of rows){
+      const read=seen.has(id);
+      v.row.className='item '+(read?'read':'pending');
+      v.s.textContent=read?'✓ Letto':'Da leggere';
+    }
+
+    byId('foreign').hidden=!extras.size;
+    byId('foreign').textContent=extras.size+' tag del portale non assegnati a questa sacca. Verificare che non vi sia materiale estraneo.';
+    byId('finish').disabled=false;
+
+    if(!byId('fallback').hidden){
+      byId('transfer').value=transferCode(cfg.nonce,new Set([...seen,...extras]));
+    }
+  }
+
+  function pause(){
+    if(controller)controller.abort();
+    controller=null;
+    reader=null;
+    starting=false;
+    byId('start').disabled=sent;
+    byId('stop').disabled=true;
+  }
+
+  byId('start').onclick=async()=>{
+    if(starting||controller||sent)return;
+
+    if(!('NDEFReader'in window)||!window.isSecureContext||window.top!==window){
+      status('Lettura NFC non disponibile. Apri questa pagina direttamente con Chrome su Android, abilita NFC e riprova.');
+      return;
+    }
+
+    starting=true;
+    byId('start').disabled=true;
+    const c=new AbortController();
+    controller=c;
+
+    try{
+      const r=new NDEFReader();
+      reader=r;
+
+      r.onreading=event=>{
+        if(controller!==c||sent)return;
+
+        const id=getRecordID(event.message,cfg.base);
+
+        if(!id){
+          status('Tag non riconosciuto: deve contenere il collegamento URL NFC del DPI creato dal portale SAF.');
+          return;
+        }
+
+        if(expected.has(id)){
+          if(seen.has(id)){
+            status('Già letto: '+expected.get(id));
+            return;
+          }
+
+          seen.add(id);
+          status('Letto: '+expected.get(id)+(seen.size===expected.size?' · Tutti i tag previsti rilevati.':''));
+
+        }else{
+          if(extras.size<200||extras.has(id)){
+            extras.add(id);
+          }else{
+            status('Troppi tag estranei rilevati. Termina il controllo e verifica la sacca.');
+            return;
+          }
+
+          status('Attenzione: tag non assegnato alla sacca. Non viene contato tra i previsti.');
+        }
+
+        update();
+      };
+
+      r.onreadingerror=()=>{
+        if(controller===c)status('Lettura non riuscita. Allontana il telefono, riprova e verifica il tag.');
+      };
+
+      await r.scan({signal:c.signal});
+
+      if(controller!==c)return;
+
+      byId('stop').disabled=false;
+      byId('finish').disabled=false;
+      status('Scansione attiva. Avvicina un tag alla volta senza cambiare pagina.');
+
+    }catch(e){
+      if(controller===c){
+        pause();
+        status('Impossibile avviare NFC: '+(e.message||e.name||'errore')+'. Verifica NFC attivo, Chrome Android e permesso di lettura.');
+      }
+    }finally{
+      starting=false;
+    }
+  };
+
+  byId('stop').onclick=()=>{
+    pause();
+    status('Scansione in pausa. Le letture già effettuate sono conservate.');
+  };
+
+  window.addEventListener('message',e=>{
+    if(e.origin!==cfg.origin||e.source!==window.opener||e.data?.type!=='SAF_NFC_ACK'||e.data.nonce!==cfg.nonce)return;
+
+    acknowledged=true;
+    status('Risultati ricevuti dal portale. Torna alla scheda del portale per confermare e salvare il controllo.');
+    byId('finish').textContent='Chiudi lettore';
+    byId('finish').disabled=false;
+  });
+
+  byId('finish').onclick=()=>{
+    if(acknowledged){
+      window.close();
+      return;
+    }
+
+    if(sent&&!acknowledged){
+      byId('fallback').hidden=false;
+      return;
+    }
+
+    pause();
+    sent=true;
+    byId('start').disabled=true;
+
+    const ids=[...seen,...extras];
+    byId('transfer').value=transferCode(cfg.nonce,new Set(ids));
+    byId('fallback').hidden=false;
+
+    if(window.opener){
+      try{
+        window.opener.postMessage({
+          type:'SAF_NFC_RESULT',
+          nonce:cfg.nonce,
+          ids
+        },cfg.origin);
+
+        status('Trasferimento in corso. Se non ricevi conferma, copia i risultati e torna alla scheda del portale.');
+
+      }catch(e){
+        status('Copia i risultati e torna al portale per importarli.');
+      }
+    }else{
+      status('Copia i risultati e torna al portale per importarli.');
+    }
+
+    byId('finish').textContent='Risultati pronti';
+  };
+
+  byId('copy').onclick=async()=>{
+    try{
+      await navigator.clipboard.writeText(byId('transfer').value);
+      status('Risultati copiati. Torna al portale e incollali nel campo Importa letture.');
+    }catch(e){
+      byId('transfer').focus();
+      byId('transfer').select();
+      status('Tieni premuto sul codice selezionato e scegli Copia.');
+    }
+  };
+
+  window.addEventListener('pagehide',pause);
+
+  if(!('NDEFReader'in window)||!window.isSecureContext||window.top!==window){
+    status('Lettura NFC disponibile con Chrome su Android in una pagina HTTPS aperta direttamente.');
+  }
+}
+</script>
+</body>
+</html>
